@@ -74,9 +74,9 @@ def _write_sync_reference(instance, org, repo, issue_number, display_id, url, id
 
 
 def _project_field_value(value):
-    # single_select arrives as {"name": ...} and iteration as {"title": ...}; other types are plain.
+    # single_select arrives as {"name": ...}, iteration as {"title": ...} and text may be {"raw": ...}; others are plain.
     if isinstance(value, dict):
-        return _raw_text(value.get("name") or value.get("title")) or ""
+        return _raw_text(value.get("name") or value.get("title") or value) or ""
     return "" if value is None else value
 
 
@@ -491,6 +491,8 @@ class Inbound(BaseInbound):
             return self.__fetch_body_html(issue.get("body"), allow_empty)
         elif name.startswith(DEFAULT.ISSUE_FIELD_PREFIX):
             return self.__fetch_issue_field(name, inbound_field_attr, allow_empty)
+        elif name.startswith(DEFAULT.PROJECT_FIELD_PREFIX):
+            return self.__fetch_project_field(name, inbound_field_attr, allow_empty)
         else:
             return self.get_payload_pattern_value(inbound_field_attr, "create")
 
@@ -527,6 +529,60 @@ class Inbound(BaseInbound):
                     return None
             self._issue_field_values = field_values or []
         return self._issue_field_values
+
+    def __fetch_project_field(self, name, inbound_field_attr, allow_empty):
+        field_id = name[len(DEFAULT.PROJECT_FIELD_PREFIX):]
+        field_values = self.__fetch_project_field_values(field_id)
+        if field_values is None:
+            # Unknown current value (no Project, issue not in it, or GitHub error): skip rather than clear.
+            return False, None
+
+        return self.__issue_field_result(field_values.get(field_id), inbound_field_attr, allow_empty)
+
+    def __fetch_project_field_values(self, field_id):
+        # Issue payloads don't carry Project field values (e.g. Status), so on create/migrate they are read from the
+        # issue's item in the mapped Project, once per event for every mapped Project field.
+        if hasattr(self, "_project_field_values") and (
+                self._project_field_values is None or field_id in self._project_field_values):
+            return self._project_field_values
+
+        self._project_field_values = None
+        project_number = (self.assets_info.get("github_project") or {}).get("id")
+        if project_number in (None, DEFAULT.NO_PROJECT_ID):
+            return None
+
+        issue = self.event.get("issue") or {}
+        repository = self.event.get("repository") or {}
+        org = (repository.get("owner") or {}).get("login")
+        field_ids = sorted(self.__mapped_project_field_ids() | {field_id})
+        try:
+            item_id = transformer_functions.find_issue_project_item_id(
+                self.instance_object, org, repository.get("name"), issue.get("number"), project_number)
+            if item_id is None:
+                as_log.info("GitHub issue [{}] is not in GitHub Project [{}], skipping its Project fields.".format(
+                    issue.get("number"), project_number))
+                return None
+            item = transformer_functions.get_project_item(
+                self.instance_object, org, project_number, item_id, field_ids)
+        except Exception as ex:
+            as_log.warn("Unable to read the GitHub Project field values of issue [{}]. The error is [{}].".format(
+                issue.get("number"), str(ex)))
+            return None
+
+        values = dict.fromkeys(field_ids)
+        for field in item.get("fields") or []:
+            if str(field.get("id")) in values:
+                values[str(field["id"])] = _project_field_value(field.get("value"))
+        self._project_field_values = values
+        return values
+
+    def __mapped_project_field_ids(self):
+        ids = set()
+        for io_field in (getattr(self, "datamap", None) or {}).get("field_mapping", []):
+            name = ((io_field or {}).get("inbound") or {}).get("name", "").lower()
+            if name.startswith(DEFAULT.PROJECT_FIELD_PREFIX):
+                ids.add(name[len(DEFAULT.PROJECT_FIELD_PREFIX):])
+        return ids
 
     def __fetch_changed_issue_field(self, inbound_field_attr):
         name = inbound_field_attr["name"].lower()
@@ -588,10 +644,45 @@ class Inbound(BaseInbound):
         return [{"act": "set", "field_value": users}]
 
     def migrate_create(self):
-        return [self.__migrate_event("opened")]
+        create_event = self.__migrate_event("opened")
+        return [create_event] + self.__migrate_comment_events(create_event)
 
     def migrate_update(self):
-        return [self.__migrate_event(Event.MIGRATE_UPDATE_ACTION)]
+        events = [self.__migrate_event(Event.MIGRATE_UPDATE_ACTION)]
+        # The triggering event is replaced by the rebuilt update, so a comment that triggered it is kept, like SFDC.
+        if "comment" in self.event:
+            events.append(self.event)
+        return events
+
+    def __migrate_comment_events(self, create_event):
+        # The event that triggered the migration (e.g. the first comment on an issue created before the mapping) is
+        # replaced by the rebuilt create, so the issue's existing comments are replayed after it, like V1 does.
+        if not (self.additional_mapping.get("comment") or {}).get("enabled"):
+            as_log.debug("Comment sync is disabled, not replaying the comments of the migrated issue.")
+            return []
+
+        issue = create_event["issue"]
+        repository = create_event["repository"]
+        sync_user = str((self.datamap.get("inbound") or {}).get("sync_user") or "")
+        try:
+            comments = transformer_functions.get_issue_comments(
+                self.instance_object, repository["owner"]["login"], repository["name"], issue["number"])
+        except Exception as ex:
+            raise as_exceptions.InboundError("Unable to read the comments of GitHub issue [{}]. Error is [{}].".format(
+                issue["number"], str(ex)), stack_trace=True)
+
+        events = [{
+            "action": "created",
+            "issue": issue,
+            "comment": comment,
+            "repository": repository,
+            "sender": comment.get("user") or {},
+        } for comment in comments
+            # Comments written by the sync user came from the other system (cyclic), as in Payload.is_cyclic_event.
+            if (comment.get("user") or {}).get("login") != sync_user]
+        as_log.info("Replaying [{}] of [{}] existing comment(s) of GitHub issue [{}] after the migrated create.".format(
+            len(events), len(comments), issue["number"]))
+        return events
 
     def __migrate_event(self, action):
         # Rebuilt from the issue's current state when AgilitySync has no record of it in the other system.
