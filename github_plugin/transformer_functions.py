@@ -160,9 +160,12 @@ def get_project_item(instance, org, project_number, item_id, field_ids=None):
 
 def find_issue_project_item_id(instance, org, repo, issue_number, project_number):
     # REST has no issue -> project item lookup; GraphQL's databaseId is the REST item id.
+    # Project numbers are only unique per owner, so the item must be in org's Project, which the callers then
+    # read/update through the org-scoped REST API.
     query = ("query($owner: String!, $repo: String!, $number: Int!) { repository(owner: $owner, name: $repo) {"
              " issue(number: $number) { projectItems(first: 50, includeArchived: true) {"
-             " nodes { databaseId project { number } } } } } }")
+             " nodes { databaseId project { number owner { ... on Organization { login } ... on User { login } } }"
+             " } } } } }")
     # GraphQL lives at /graphql on github.com and /api/graphql on Enterprise (REST base /api/v3).
     base_url = instance.base_url[:-len("/v3")] if instance.base_url.endswith("/v3") else instance.base_url
     response = instance.post("graphql", {"query": query, "variables": {
@@ -173,7 +176,9 @@ def find_issue_project_item_id(instance, org, repo, issue_number, project_number
 
     issue = ((response.get("data") or {}).get("repository") or {}).get("issue") or {}
     for node in (issue.get("projectItems") or {}).get("nodes") or []:
-        if str((node.get("project") or {}).get("number")) == str(project_number):
+        project = node.get("project") or {}
+        owner = ((project.get("owner") or {}).get("login") or "").lower()
+        if str(project.get("number")) == str(project_number) and owner == str(org).lower():
             return node["databaseId"]
     return None
 

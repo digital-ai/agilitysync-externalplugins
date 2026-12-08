@@ -74,9 +74,12 @@ def _write_sync_reference(instance, org, repo, issue_number, display_id, url, id
 
 
 def _project_field_value(value):
-    # single_select arrives as {"name": ...}, iteration as {"title": ...} and text may be {"raw": ...}; others are plain.
+    # single_select arrives as {"name": ...} and iteration as {"title": ...}, either possibly {"raw": ...}; text read
+    # from the REST item may itself be {"raw": ...}. Only the text is returned, never the dict.
     if isinstance(value, dict):
-        return _raw_text(value.get("name") or value.get("title") or value) or ""
+        label = value.get("name") or value.get("title")
+        text = _raw_text(label) if label is not None else value.get("raw")
+        return text or ""
     return "" if value is None else value
 
 
