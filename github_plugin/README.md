@@ -78,7 +78,7 @@ Webhooks can also be set up manually if your organization does not allow automat
 
 - Issues created in GitHub with an issue type are created **once** in Agility, even though GitHub sends more than one notification for a new issue.
 - If an issue's type is set after the issue was created, the issue is created in Agility at that point.
-- Issues that existed before the mapping was activated are created in Agility the next time they are changed in GitHub. GitHub Project field values are not included in that first create; they sync on their next change.
+- Issues that existed before the mapping was activated are created in Agility the next time they are changed or commented on in GitHub. Their current mapped GitHub Project field values (such as Status) are included in that first create when the issue is in the GitHub Project selected in the mapping. When comment sync is enabled, the issue's existing comments (including the one that triggered the create) are copied to Agility too.
 - New issues created in GitHub from Agility are automatically added to the GitHub Project selected in the mapping.
 - Once an issue is closed, further changes to it (including GitHub Project automation such as "Item closed → Done") are not synced, so a closed or deleted item is never re-created in Agility.
 

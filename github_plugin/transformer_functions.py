@@ -150,16 +150,22 @@ def update_project_item(instance, org, project_number, item_id, payload):
     return response
 
 
-def get_project_item(instance, org, project_number, item_id):
+def get_project_item(instance, org, project_number, item_id, field_ids=None):
+    # Field values are only returned for the field ids asked for (just Title otherwise).
     path = "orgs/{}/projectsV2/{}/items/{}".format(org, project_number, item_id)
+    if field_ids:
+        return instance.get(path, query_str=urlencode({"fields": ",".join(str(field_id) for field_id in field_ids)}))
     return instance.get(path)
 
 
 def find_issue_project_item_id(instance, org, repo, issue_number, project_number):
     # REST has no issue -> project item lookup; GraphQL's databaseId is the REST item id.
+    # Project numbers are only unique per owner, so the item must be in org's Project, which the callers then
+    # read/update through the org-scoped REST API.
     query = ("query($owner: String!, $repo: String!, $number: Int!) { repository(owner: $owner, name: $repo) {"
              " issue(number: $number) { projectItems(first: 50, includeArchived: true) {"
-             " nodes { databaseId project { number } } } } } }")
+             " nodes { databaseId project { number owner { ... on Organization { login } ... on User { login } } }"
+             " } } } } }")
     # GraphQL lives at /graphql on github.com and /api/graphql on Enterprise (REST base /api/v3).
     base_url = instance.base_url[:-len("/v3")] if instance.base_url.endswith("/v3") else instance.base_url
     response = instance.post("graphql", {"query": query, "variables": {
@@ -170,7 +176,9 @@ def find_issue_project_item_id(instance, org, repo, issue_number, project_number
 
     issue = ((response.get("data") or {}).get("repository") or {}).get("issue") or {}
     for node in (issue.get("projectItems") or {}).get("nodes") or []:
-        if str((node.get("project") or {}).get("number")) == str(project_number):
+        project = node.get("project") or {}
+        owner = ((project.get("owner") or {}).get("login") or "").lower()
+        if str(project.get("number")) == str(project_number) and owner == str(org).lower():
             return node["databaseId"]
     return None
 
@@ -277,6 +285,18 @@ def add_issue_comment(instance, org, repo, issue_number, comment):
     path = "repos/{}/{}/issues/{}/comments".format(org, repo, issue_number)
     response = instance.post(path, {"body": comment})
     return response
+
+
+def get_issue_comments(instance, org, repo, issue_number, per_page=100):
+    # Oldest first; the REST client doesn't follow Link headers, so pages are read until a short one.
+    path = "repos/{}/{}/issues/{}/comments".format(org, repo, issue_number)
+    comments, page = [], 1
+    while True:
+        batch = instance.get(path, query_str=urlencode({"per_page": per_page, "page": page})) or []
+        comments.extend(batch)
+        if len(batch) < per_page:
+            return comments
+        page += 1
 
 
 def add_sub_issue(instance, org, repo, parent_issue_number, sub_issue_id):
